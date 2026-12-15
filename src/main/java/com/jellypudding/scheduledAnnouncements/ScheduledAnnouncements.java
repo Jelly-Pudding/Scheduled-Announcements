@@ -10,13 +10,17 @@ import org.bukkit.command.Command;
 import org.bukkit.command.CommandSender;
 import org.bukkit.command.TabCompleter;
 import org.bukkit.configuration.ConfigurationSection;
+import org.bukkit.configuration.InvalidConfigurationException;
 import org.bukkit.configuration.file.FileConfiguration;
+import org.bukkit.configuration.file.YamlConfiguration;
 import org.bukkit.plugin.java.JavaPlugin;
 import net.kyori.adventure.text.Component;
 import net.kyori.adventure.text.format.NamedTextColor;
 import net.kyori.adventure.text.event.ClickEvent;
 import org.jetbrains.annotations.NotNull;
 
+import java.io.File;
+import java.io.IOException;
 import java.time.ZonedDateTime;
 import java.util.*;
 
@@ -27,6 +31,7 @@ public class ScheduledAnnouncements extends JavaPlugin implements TabCompleter {
     private String globalPrefixText;
     private NamedTextColor globalPrefixColor;
     private NamedTextColor globalMessageColor;
+    private ZonedDateTime lastCheck = ZonedDateTime.now();
 
     @Override
     public void onEnable() {
@@ -116,13 +121,17 @@ public class ScheduledAnnouncements extends JavaPlugin implements TabCompleter {
         Bukkit.getScheduler().runTaskTimer(this, this::checkAndBroadcastAnnouncements, 20L, 20L); // Check every second
     }
 
+    // Checks are a second apart only at a steady 20 TPS. Asking what fell due since the last check
+    // neither skips a time that passed between two checks nor repeats one that two checks share.
     private void checkAndBroadcastAnnouncements() {
         ZonedDateTime now = ZonedDateTime.now();
         for (Map.Entry<String, AnnouncementConfig> entry : announcements.entrySet()) {
-            if (entry.getValue().executionTime.isMatch(now)) {
+            Optional<ZonedDateTime> due = entry.getValue().executionTime.nextExecution(lastCheck);
+            if (due.isPresent() && !due.get().isAfter(now)) {
                 broadcastAnnouncement(entry.getValue());
             }
         }
+        lastCheck = now;
     }
 
     private void broadcastAnnouncement(AnnouncementConfig config) {
@@ -131,17 +140,20 @@ public class ScheduledAnnouncements extends JavaPlugin implements TabCompleter {
     }
 
     private Component parseAnnouncement(AnnouncementConfig config) {
-        String[] parts = config.message.split("\\|");
+        // Only a web address after the last bar is a link. Any other bar is part of the text.
+        int bar = config.message.lastIndexOf('|');
+        String url = config.message.substring(bar + 1).trim();
+        boolean linked = bar >= 0 && (url.startsWith("https://") || url.startsWith("http://"));
+        String text = linked ? config.message.substring(0, bar).trim() : config.message;
         Component message = Component.empty();
 
         if (!config.prefixText.isEmpty()) {
             message = message.append(Component.text(config.prefixText + " ", config.prefixColor));
         }
 
-        Component contentComponent = Component.text(parts[0].trim(), config.messageColor);
+        Component contentComponent = Component.text(text, config.messageColor);
 
-        if (parts.length > 1) {
-            String url = parts[1].trim();
+        if (linked) {
             contentComponent = contentComponent.clickEvent(ClickEvent.openUrl(url));
         }
 
@@ -155,6 +167,14 @@ public class ScheduledAnnouncements extends JavaPlugin implements TabCompleter {
         if (command.getName().equalsIgnoreCase("scheduledannouncements")) {
             if (args.length > 0 && args[0].equalsIgnoreCase("reload")) {
                 if (sender.hasPermission("scheduledannouncements.reload")) {
+                    // A file that does not parse would load as empty and drop every announcement.
+                    try {
+                        new YamlConfiguration().load(new File(getDataFolder(), "config.yml"));
+                    } catch (IOException | InvalidConfigurationException e) {
+                        getLogger().warning("config.yml was not reloaded: " + e.getMessage());
+                        sender.sendMessage(Component.text("config.yml has an error and was not reloaded. See the console.", NamedTextColor.RED));
+                        return true;
+                    }
                     loadConfig();
                     sender.sendMessage(Component.text("ScheduledAnnouncements config reloaded!", NamedTextColor.GREEN));
                     return true;
